@@ -10,30 +10,66 @@
 // ┃ of the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). ┃
 // ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
-export async function main(colorMode) {
-    await import("@perspective-dev/viewer", { type: "module" });
-    await import("@perspective-dev/viewer-datagrid");
+const SECURITIES = [
+    "AAPL.N",
+    "MSFT.N",
+    "AMZN.N",
+    "GOOGL.N",
+    "FB.N",
+    "TSLA.N",
+    "BABA.N",
+    "TSM.N",
+    "V.N",
+    "NVDA.N",
+    "JPM.N",
+    "JNJ.N",
+    "WMT.N",
+    "UNH.N",
+    "MA.N",
+    "BAC.N",
+    "DIS.N",
+    "ASML.N",
+    "ADBE.N",
+    "CMCSA.N",
+    "NKE.N",
+    "XOM.N",
+    "TM.N",
+    "KO.N",
+    "ORCL.N",
+    "NFLX.N",
+];
 
-    await customElements.whenDefined("perspective-viewer");
-    const viewers = document.querySelectorAll(
-        "perspective-viewer:not(.nosuperstore)",
-    );
+const CLIENTS = [
+    "Homer",
+    "Marge",
+    "Bart",
+    "Lisa",
+    "Maggie",
+    "Barney",
+    "Ned",
+    "Moe",
+];
 
-    const { SUPERSTORE_TABLE } = await import("@site/src/data/superstore.js");
+let id = 0;
 
-    for (const viewer of viewers) {
-        viewer.load(SUPERSTORE_TABLE);
-        const token = {
-            settings: true,
-            theme: colorMode === "dark" ? "Pro Dark" : "Pro Light",
-        };
+function randn_bm(): number {
+    let u = 0,
+        v = 0;
+    while (u === 0) u = Math.random();
+    while (v === 0) v = Math.random();
+    return Math.sqrt(-2.0 * Math.log(u)) * Math.cos(2.0 * Math.PI * v);
+}
 
-        for (const attribute of viewer.attributes) {
-            if (attribute.name !== "settings" && attribute.name !== "theme") {
-                token[attribute.name] = JSON.parse(attribute.nodeValue);
-            }
-        }
-
-        viewer.restore(token);
-    }
+export function random_row() {
+    id = id % 1000;
+    return {
+        name: SECURITIES[Math.floor(Math.random() * SECURITIES.length)],
+        client: CLIENTS[Math.floor(Math.random() * CLIENTS.length)],
+        lastUpdate: new Date(),
+        chg: randn_bm() * 10,
+        bid: randn_bm() * 5 + 95,
+        ask: randn_bm() * 5 + 105,
+        vol: randn_bm() * 5 + 105,
+        id: id++,
+    };
 }

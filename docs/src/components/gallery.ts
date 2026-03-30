@@ -10,23 +10,57 @@
 // ┃ of the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). ┃
 // ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
-import React, { useEffect } from "react";
-import DocItem from "@theme/DocItem";
-import { useColorMode } from "@docusaurus/theme-common";
-import ExecutionEnvironment from "@docusaurus/ExecutionEnvironment";
-import _styles from "./styles.module.css";
+import EXAMPLES from "../data/features.js";
+import { SUPERSTORE_TABLE } from "../data/superstore.js";
+import { getColorMode, getPerspectiveTheme } from "./theme.js";
 
-export default function PerspectiveDocItem(props) {
-    if (ExecutionEnvironment.canUseDOM) {
-        const { colorMode } = useColorMode();
+function showOverlay(index: number) {
+    const overlay = document.createElement("div");
+    overlay.className = "gallery-overlay";
 
-        useEffect(() => {
-            (async () => {
-                const { main } = await import("./browser.js");
-                main(colorMode);
-            })();
-        }, [colorMode]);
-    }
+    const viewer = document.createElement("perspective-viewer") as any;
+    viewer.setAttribute("theme", getPerspectiveTheme());
+    overlay.appendChild(viewer);
 
-    return <DocItem {...props} />;
+    overlay.addEventListener("click", (event) => {
+        if (event.target === overlay) {
+            overlay.remove();
+            document
+                .querySelectorAll(".gallery img")
+                .forEach((img) => img.classList.remove("dimmed"));
+        }
+    });
+
+    document.body.appendChild(overlay);
+
+    SUPERSTORE_TABLE.then((table: any) => {
+        viewer.load(table);
+        viewer.restore({
+            plugin: "Datagrid",
+            group_by: [],
+            expressions: {},
+            split_by: [],
+            sort: [],
+            aggregates: {},
+            ...EXAMPLES[index].config,
+            settings: true,
+        });
+    });
+}
+
+export function initGallery(container: HTMLElement) {
+    const color = getColorMode() === "dark" ? "_dark" : "";
+
+    EXAMPLES.forEach((config: any, i: number) => {
+        const img = document.createElement("img");
+        img.alt = config.description;
+        img.src = `/features/feature_${i}${color}.png`;
+        img.addEventListener("click", () => {
+            container
+                .querySelectorAll("img")
+                .forEach((el) => el.classList.add("dimmed"));
+            showOverlay(i);
+        });
+        container.appendChild(img);
+    });
 }

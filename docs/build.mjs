@@ -10,12 +10,18 @@
 // ┃ of the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). ┃
 // ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
-const puppeteer = require("puppeteer");
-const fs = require("fs");
-const cp = require("child_process");
-const path = require("node:path");
-const mkdirp = require("mkdirp");
-const EXAMPLES = require("./src/components/ExampleGallery/features.js").default;
+import puppeteer from "puppeteer";
+import * as fs from "node:fs";
+import * as cp from "node:child_process";
+import * as path from "node:path";
+import { fileURLToPath } from "node:url";
+
+import EXAMPLES from "./src/data/features.js";
+
+const __dirname = path.dirname(fileURLToPath(import.meta.url));
+
+// features.js uses CJS exports.default, import it dynamically
+// const EXAMPLES = (await import("./src/data/features.ts")).default;
 
 const perspective = import(
     "@perspective-dev/client/dist/esm/perspective.node.js"
@@ -30,13 +36,9 @@ function shuffle(array) {
     let currentIndex = array.length,
         randomIndex;
 
-    // While there remain elements to shuffle.
     while (currentIndex != 0) {
-        // Pick a remaining element.
         randomIndex = Math.floor(Math.random() * currentIndex);
         currentIndex--;
-
-        // And swap it with the current element.
         [array[currentIndex], array[randomIndex]] = [
             array[randomIndex],
             array[currentIndex],
@@ -64,7 +66,7 @@ async function run_with_theme(page, is_dark = false) {
     const files = [];
     for (const idx in EXAMPLES) {
         const { config, viewport } = EXAMPLES[idx];
-        await await page.setViewport(viewport || DEFAULT_VIEWPORT);
+        await page.setViewport(viewport || DEFAULT_VIEWPORT);
         const new_config = Object.assign(
             {
                 plugin: "Datagrid",
@@ -103,8 +105,6 @@ async function run_with_theme(page, is_dark = false) {
             " ",
         )} static/features/montage${is_dark ? "_dark" : "_light"}.png`,
     );
-
-    // fs.writeFileSync("features/index.html", `<html><style>img{width:200px;height:150px;</style><body>${html.join("")}</body></html>`);
 }
 
 async function run() {
@@ -133,7 +133,6 @@ async function run() {
         await server.close();
     }
 
-    // TODO There is a typescript module annoyingly called `blocks`.
     if (!fs.existsSync("static/blocks")) {
         fs.mkdirSync("static/blocks");
     }

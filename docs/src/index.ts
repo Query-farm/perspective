@@ -10,25 +10,29 @@
 // ┃ of the [Apache License 2.0](https://www.apache.org/licenses/LICENSE-2.0). ┃
 // ┗━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━━┛
 
-const WORKER = (async () => {
-    const perspective = await import("@perspective-dev/client");
-    const perspective_viewer = await import("@perspective-dev/viewer");
-    const server_wasm = import(
-        "@perspective-dev/server/dist/wasm/perspective-server.wasm"
-    );
+import { initTheme, createThemeToggle } from "./components/theme.js";
+import { initDemo } from "./components/demo.js";
+import { initGallery } from "./components/gallery.js";
 
-    const client_wasm = import(
-        "@perspective-dev/viewer/dist/wasm/perspective-viewer.wasm"
-    );
+initTheme();
+document.getElementById("theme-toggle")!.replaceWith(createThemeToggle());
 
-    await Promise.all([
-        perspective.init_server(server_wasm.then((x) => x.default)),
-        perspective_viewer.init_client(client_wasm.then((x) => x.default)),
-    ]);
+const page = document.getElementById("page")!;
 
-    return await perspective.worker();
-})();
-
-export function worker() {
-    return WORKER;
+function handleScroll() {
+    const scrollTop = document.documentElement.scrollTop;
+    console.log("scroll");
+    if (scrollTop > 90 && page.classList.contains("header-shift")) {
+        page.classList.remove("header-shift");
+    } else if (scrollTop <= 90 && !page.classList.contains("header-shift")) {
+        page.classList.add("header-shift");
+    }
 }
+
+document.addEventListener("scroll", handleScroll);
+
+const demoContainer = document.getElementById("demo-container")!;
+initDemo(demoContainer);
+
+const gallery = document.getElementById("gallery")!;
+initGallery(gallery);
