@@ -25,8 +25,10 @@ const emscripten = pkg.emscripten;
 dotenv.config({ path: "./.perspectiverc", quiet: true });
 
 function base() {
-    return path.resolve(getWorkspaceRoot(), ".emsdk");
+    return path.resolve(getWorkspaceRoot(), ".emsdk").replace(/\\/g, "/");
 }
+
+console.error("Absolute path", base());
 
 function emsdk_checkout() {
     $.sync`git clone https://github.com/emscripten-core/emsdk.git ${base()}`;
@@ -35,7 +37,7 @@ function emsdk_checkout() {
 function emsdk(...args) {
     const basedir = base();
     const suffix = os.type() == "Windows_NT" ? ".bat" : "";
-    const emsdkBin = path.join(basedir, "emsdk" + suffix);
+    const emsdkBin = path.join(basedir, "emsdk" + suffix).replace(/\\/g, "/");
     $.sync`${emsdkBin} ${args}`;
 }
 
