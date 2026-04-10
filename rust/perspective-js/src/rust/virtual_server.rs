@@ -402,6 +402,56 @@ impl VirtualServerHandler for JsServerHandler {
         })
     }
 
+    fn view_collapse(
+        &self,
+        view_id: &str,
+        row_index: u32,
+    ) -> HandlerFuture<Result<u32, Self::Error>> {
+        let has_method = Reflect::get(&self.0, &JsValue::from_str("viewCollapse"))
+            .map(|val| !val.is_undefined())
+            .unwrap_or(false);
+
+        if !has_method {
+            return Box::pin(async { Ok(0) });
+        }
+
+        let handler = self.0.clone();
+        let view_id = view_id.to_string();
+        Box::pin(async move {
+            let this = JsServerHandler(handler);
+            let args = Array::new();
+            args.push(&JsValue::from_str(&view_id));
+            args.push(&JsValue::from_f64(row_index as f64));
+            let result = this.call_method_js_async("viewCollapse", &args).await?;
+            Ok(result.as_f64().unwrap_or(0.0) as u32)
+        })
+    }
+
+    fn view_expand(
+        &self,
+        view_id: &str,
+        row_index: u32,
+    ) -> HandlerFuture<Result<u32, Self::Error>> {
+        let has_method = Reflect::get(&self.0, &JsValue::from_str("viewExpand"))
+            .map(|val| !val.is_undefined())
+            .unwrap_or(false);
+
+        if !has_method {
+            return Box::pin(async { Ok(0) });
+        }
+
+        let handler = self.0.clone();
+        let view_id = view_id.to_string();
+        Box::pin(async move {
+            let this = JsServerHandler(handler);
+            let args = Array::new();
+            args.push(&JsValue::from_str(&view_id));
+            args.push(&JsValue::from_f64(row_index as f64));
+            let result = this.call_method_js_async("viewExpand", &args).await?;
+            Ok(result.as_f64().unwrap_or(0.0) as u32)
+        })
+    }
+
     fn table_make_port(
         &self,
         _req: &perspective_client::proto::TableMakePortReq,
@@ -662,7 +712,7 @@ impl VirtualDataSlice {
                 .unwrap()
                 .as_mut()
                 .unwrap()
-                .set_col(name, group_by_index, index as usize, None as Option<i32>)
+                .set_col(name, group_by_index, index as usize, None as Option<i64>)
                 .unwrap();
         } else if let Some(n) = val.as_f64() {
             self.1
@@ -670,7 +720,7 @@ impl VirtualDataSlice {
                 .unwrap()
                 .as_mut()
                 .unwrap()
-                .set_col(name, group_by_index, index as usize, Some(n as i32))
+                .set_col(name, group_by_index, index as usize, Some(n as i64))
                 .unwrap();
         } else {
             tracing::error!("Unhandled integer value");

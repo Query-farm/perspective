@@ -16,6 +16,7 @@ use indexmap::IndexMap;
 use prost::Message as ProstMessage;
 use prost::bytes::{Bytes, BytesMut};
 
+use super::data::VirtualDataCell;
 use super::error::VirtualServerError;
 use super::handler::VirtualServerHandler;
 use crate::config::{ViewConfig, ViewConfigUpdate};
@@ -24,11 +25,11 @@ use crate::proto::table_validate_expr_resp::ExprValidationError;
 use crate::proto::{
     ColumnType, GetFeaturesResp, GetHostedTablesResp, MakeTableResp, Request, Response,
     ServerError, TableMakePortResp, TableMakeViewResp, TableOnDeleteResp, TableRemoveDeleteResp,
-    TableSchemaResp, TableSizeResp, TableValidateExprResp, ViewColumnPathsResp, ViewDeleteResp,
-    ViewDimensionsResp, ViewExpressionSchemaResp, ViewGetConfigResp, ViewGetMinMaxResp,
-    ViewOnDeleteResp, ViewOnUpdateResp, ViewRemoveDeleteResp, ViewRemoveOnUpdateResp,
-    ViewSchemaResp, ViewToArrowResp, ViewToColumnsStringResp, ViewToCsvResp,
-    ViewToNdjsonStringResp, ViewToRowsStringResp,
+    TableSchemaResp, TableSizeResp, TableValidateExprResp, ViewCollapseResp, ViewColumnPathsResp,
+    ViewDeleteResp, ViewDimensionsResp, ViewExpandResp, ViewExpressionSchemaResp,
+    ViewGetConfigResp, ViewGetMinMaxResp, ViewOnDeleteResp, ViewOnUpdateResp, ViewRemoveDeleteResp,
+    ViewRemoveOnUpdateResp, ViewSchemaResp, ViewToArrowResp, ViewToColumnsStringResp,
+    ViewToCsvResp, ViewToNdjsonStringResp, ViewToRowsStringResp,
 };
 
 macro_rules! respond {
@@ -317,6 +318,7 @@ impl<T: VirtualServerHandler> VirtualServer<T> {
                 let viewport = view_to_csv_req.viewport.unwrap();
                 let schema = self.get_cached_view_schema(&msg.entity_id, false).await?;
                 let config = self.view_configs.get(&msg.entity_id).unwrap();
+                let group_by_len = config.group_by.len();
                 let mut cols = self
                     .handler
                     .view_get_data(msg.entity_id.as_str(), config, &schema, &viewport)
@@ -324,17 +326,43 @@ impl<T: VirtualServerHandler> VirtualServer<T> {
 
                 let rows = cols.render_to_rows();
                 let mut csv = String::new();
+
+                // Build header — expand __ROW_PATH__ into individual group-by columns
                 if let Some(first_row) = rows.first() {
-                    let headers: Vec<&str> = first_row.keys().map(|k| k.as_str()).collect();
+                    let mut headers: Vec<String> = Vec::new();
+                    for (key, _cell) in first_row.iter() {
+                        if key == "__ROW_PATH__" {
+                            for i in 0..group_by_len {
+                                headers.push(config.group_by.get(i).cloned().unwrap_or_default());
+                            }
+                        } else {
+                            headers.push(key.clone());
+                        }
+                    }
                     csv.push_str(&headers.join(","));
                     csv.push('\n');
                 }
 
+                // Build rows — expand RowPath cells into individual scalar values
                 for row in &rows {
-                    let values: Vec<String> = row
-                        .values()
-                        .map(|cell| serde_json::to_string(cell).unwrap_or_default())
-                        .collect();
+                    let mut values: Vec<String> = Vec::new();
+                    for (key, cell) in row.iter() {
+                        if key == "__ROW_PATH__" {
+                            if let VirtualDataCell::RowPath(path) = cell {
+                                for i in 0..group_by_len {
+                                    if i < path.len() {
+                                        values.push(
+                                            serde_json::to_string(&path[i]).unwrap_or_default(),
+                                        );
+                                    } else {
+                                        values.push(String::new());
+                                    }
+                                }
+                            }
+                        } else {
+                            values.push(serde_json::to_string(cell).unwrap_or_default());
+                        }
+                    }
                     csv.push_str(&values.join(","));
                     csv.push('\n');
                 }
@@ -435,6 +463,20 @@ impl<T: VirtualServerHandler> VirtualServer<T> {
             },
             ViewRemoveDeleteReq(_) => {
                 respond!(msg, ViewRemoveDeleteResp {})
+            },
+            ViewCollapseReq(req) => {
+                let num_changed = self
+                    .handler
+                    .view_collapse(msg.entity_id.as_str(), req.row_index)
+                    .await?;
+                respond!(msg, ViewCollapseResp { num_changed })
+            },
+            ViewExpandReq(req) => {
+                let num_changed = self
+                    .handler
+                    .view_expand(msg.entity_id.as_str(), req.row_index)
+                    .await?;
+                respond!(msg, ViewExpandResp { num_changed })
             },
             x => {
                 // Return an error response instead of empty bytes

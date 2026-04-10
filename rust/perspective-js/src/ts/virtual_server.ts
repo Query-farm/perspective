@@ -74,6 +74,8 @@ export interface VirtualServerHandler {
         config: ViewConfig,
     ): { min: any; max: any } | Promise<{ min: any; max: any }>;
     getFeatures?(): ServerFeatures | Promise<ServerFeatures>;
+    viewCollapse?(viewId: string, rowIndex: number): number | Promise<number>;
+    viewExpand?(viewId: string, rowIndex: number): number | Promise<number>;
     makeTable?(
         tableId: string,
         data: string | Uint8Array,

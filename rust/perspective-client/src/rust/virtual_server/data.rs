@@ -14,12 +14,15 @@ use std::error::Error;
 use std::sync::Arc;
 
 use arrow_array::builder::{
-    BooleanBuilder, Float64Builder, Int32Builder, StringBuilder, TimestampMillisecondBuilder,
+    BooleanBuilder, Float64Builder, StringBuilder, TimestampMillisecondBuilder,
 };
 use arrow_array::{
-    Array, ArrayRef, BooleanArray, Date32Array, Decimal128Array, Float64Array, Int32Array,
-    Int64Array, RecordBatch, StringArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray,
+    Array, ArrayRef, BooleanArray, Date32Array, Date64Array, Decimal128Array, FixedSizeBinaryArray,
+    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, RecordBatch,
+    StringArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
+    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
+    UInt64Array,
 };
 use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
@@ -35,7 +38,7 @@ pub enum ColumnBuilder {
     Boolean(BooleanBuilder),
     String(StringBuilder),
     Float(Float64Builder),
-    Integer(Int32Builder),
+    Integer(arrow_array::builder::Int64Builder),
     Datetime(TimestampMillisecondBuilder),
 }
 
@@ -49,7 +52,7 @@ pub enum VirtualDataCell {
     Boolean(Option<bool>),
     String(Option<String>),
     Float(Option<f64>),
-    Integer(Option<i32>),
+    Integer(Option<i64>),
     Datetime(Option<i64>),
     RowPath(Vec<Scalar>),
 }
@@ -125,47 +128,29 @@ impl SetVirtualDataColumn for Option<f64> {
     }
 }
 
-impl SetVirtualDataColumn for Option<i32> {
-    fn write_to(self, col: &mut ColumnBuilder) -> Result<(), &'static str> {
-        if let ColumnBuilder::Integer(builder) = col {
-            match self {
-                Some(v) => builder.append_value(v),
-                None => builder.append_null(),
-            }
-            Ok(())
-        } else {
-            Err("Bad type")
-        }
-    }
-
-    fn new_builder() -> ColumnBuilder {
-        ColumnBuilder::Integer(Int32Builder::new())
-    }
-
-    fn to_scalar(self) -> Scalar {
-        if let Some(x) = self {
-            Scalar::Float(x as f64)
-        } else {
-            Scalar::Null
-        }
-    }
-}
-
 impl SetVirtualDataColumn for Option<i64> {
     fn write_to(self, col: &mut ColumnBuilder) -> Result<(), &'static str> {
-        if let ColumnBuilder::Datetime(builder) = col {
-            match self {
-                Some(v) => builder.append_value(v),
-                None => builder.append_null(),
-            }
-            Ok(())
-        } else {
-            Err("Bad type")
+        match col {
+            ColumnBuilder::Integer(builder) => {
+                match self {
+                    Some(v) => builder.append_value(v),
+                    None => builder.append_null(),
+                }
+                Ok(())
+            },
+            ColumnBuilder::Datetime(builder) => {
+                match self {
+                    Some(v) => builder.append_value(v),
+                    None => builder.append_null(),
+                }
+                Ok(())
+            },
+            _ => Err("Bad type"),
         }
     }
 
     fn new_builder() -> ColumnBuilder {
-        ColumnBuilder::Datetime(TimestampMillisecondBuilder::new())
+        ColumnBuilder::Integer(arrow_array::builder::Int64Builder::new())
     }
 
     fn to_scalar(self) -> Scalar {
@@ -176,6 +161,8 @@ impl SetVirtualDataColumn for Option<i64> {
         }
     }
 }
+
+// Note: Option<i64> impl for Datetime is merged into the Integer impl above
 
 impl SetVirtualDataColumn for Option<bool> {
     fn write_to(self, col: &mut ColumnBuilder) -> Result<(), &'static str> {
@@ -259,6 +246,26 @@ fn cast_to_int64(array: &ArrayRef) -> Result<Vec<i64>, Box<dyn Error>> {
                 });
             }
         },
+        DataType::UInt32 => {
+            let arr = array.as_any().downcast_ref::<UInt32Array>().unwrap();
+            for i in 0..num_rows {
+                result.push(if arr.is_null(i) {
+                    0
+                } else {
+                    arr.value(i) as i64
+                });
+            }
+        },
+        DataType::UInt64 => {
+            let arr = array.as_any().downcast_ref::<UInt64Array>().unwrap();
+            for i in 0..num_rows {
+                result.push(if arr.is_null(i) {
+                    0
+                } else {
+                    arr.value(i) as i64
+                });
+            }
+        },
         dt => return Err(format!("Cannot cast {} to Int64", dt).into()),
     }
     Ok(result)
@@ -301,6 +308,39 @@ fn extract_scalar(array: &ArrayRef, row_idx: usize) -> Scalar {
             let arr = array.as_any().downcast_ref::<Date32Array>().unwrap();
             Scalar::Float(arr.value(row_idx) as f64 * 86_400_000.0)
         },
+        DataType::Dictionary(key_type, _) => {
+            macro_rules! extract_dict_str {
+                ($key_type:ty) => {{
+                    let dict = array
+                        .as_any()
+                        .downcast_ref::<arrow_array::DictionaryArray<$key_type>>()
+                        .unwrap();
+                    let values = dict.values();
+                    let key = dict.keys().value(row_idx) as usize;
+                    if let Some(sv) = values.as_any().downcast_ref::<StringArray>() {
+                        Scalar::String(sv.value(key).to_string())
+                    } else if let Some(lsv) = values
+                        .as_any()
+                        .downcast_ref::<arrow_array::LargeStringArray>()
+                    {
+                        Scalar::String(lsv.value(key).to_string())
+                    } else {
+                        Scalar::String(format!("{:?}", values))
+                    }
+                }};
+            }
+            match key_type.as_ref() {
+                DataType::Int8 => extract_dict_str!(arrow_array::types::Int8Type),
+                DataType::Int16 => extract_dict_str!(arrow_array::types::Int16Type),
+                DataType::Int32 => extract_dict_str!(arrow_array::types::Int32Type),
+                DataType::Int64 => extract_dict_str!(arrow_array::types::Int64Type),
+                DataType::UInt8 => extract_dict_str!(arrow_array::types::UInt8Type),
+                DataType::UInt16 => extract_dict_str!(arrow_array::types::UInt16Type),
+                DataType::UInt32 => extract_dict_str!(arrow_array::types::UInt32Type),
+                DataType::UInt64 => extract_dict_str!(arrow_array::types::UInt64Type),
+                _ => Scalar::String(format!("{:?}", array)),
+            }
+        },
         _ => Scalar::String(format!("{:?}", array)),
     }
 }
@@ -338,6 +378,19 @@ fn timestamp_to_millis(array: &ArrayRef, unit: &TimeUnit) -> ArrayRef {
     Arc::new(millis) as ArrayRef
 }
 
+/// Coerce all columns in a RecordBatch to Perspective-compatible Arrow types.
+fn coerce_batch(batch: &RecordBatch) -> Result<RecordBatch, Box<dyn Error>> {
+    let schema = batch.schema();
+    let mut fields = Vec::new();
+    let mut arrays = Vec::new();
+    for (idx, field) in schema.fields().iter().enumerate() {
+        let (new_field, new_array) = coerce_column(field.name(), field, batch.column(idx))?;
+        fields.push(new_field);
+        arrays.push(new_array);
+    }
+    Ok(RecordBatch::try_new(Arc::new(Schema::new(fields)), arrays)?)
+}
+
 fn coerce_column(
     name: &str,
     field: &Field,
@@ -347,17 +400,77 @@ fn coerce_column(
         DataType::Boolean
         | DataType::Utf8
         | DataType::Float64
-        | DataType::Int32
+        | DataType::Int64
         | DataType::Date32 => Ok((
             Field::new(name, field.data_type().clone(), true),
             array.clone(),
         )),
-        DataType::Timestamp(TimeUnit::Millisecond, _) => Ok((
-            Field::new(name, DataType::Timestamp(TimeUnit::Millisecond, None), true),
+        DataType::Int32 => {
+            let arr = array.as_any().downcast_ref::<Int32Array>().unwrap();
+            let result: Int64Array = arr.iter().map(|v| v.map(|v| v as i64)).collect();
+            Ok((
+                Field::new(name, DataType::Int64, true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => Ok((
+            Field::new(
+                name,
+                DataType::Timestamp(TimeUnit::Millisecond, tz.clone()),
+                true,
+            ),
             array.clone(),
         )),
-        DataType::Int64 => {
-            let arr = array.as_any().downcast_ref::<Int64Array>().unwrap();
+        DataType::Int8 => {
+            let arr = array.as_any().downcast_ref::<Int8Array>().unwrap();
+            let result: Int64Array = arr.iter().map(|v| v.map(|v| v as i64)).collect();
+            Ok((
+                Field::new(name, DataType::Int64, true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::Int16 => {
+            let arr = array.as_any().downcast_ref::<Int16Array>().unwrap();
+            let result: Int64Array = arr.iter().map(|v| v.map(|v| v as i64)).collect();
+            Ok((
+                Field::new(name, DataType::Int64, true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::UInt8 => {
+            let arr = array.as_any().downcast_ref::<UInt8Array>().unwrap();
+            let result: Int64Array = arr.iter().map(|v| v.map(|v| v as i64)).collect();
+            Ok((
+                Field::new(name, DataType::Int64, true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::UInt16 => {
+            let arr = array.as_any().downcast_ref::<UInt16Array>().unwrap();
+            let result: Int64Array = arr.iter().map(|v| v.map(|v| v as i64)).collect();
+            Ok((
+                Field::new(name, DataType::Int64, true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::UInt32 => {
+            let arr = array.as_any().downcast_ref::<UInt32Array>().unwrap();
+            let result: Int64Array = arr.iter().map(|v| v.map(|v| v as i64)).collect();
+            Ok((
+                Field::new(name, DataType::Int64, true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::UInt64 => {
+            let arr = array.as_any().downcast_ref::<UInt64Array>().unwrap();
+            let result: Int64Array = arr.iter().map(|v| v.map(|v| v as i64)).collect();
+            Ok((
+                Field::new(name, DataType::Int64, true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::Float32 => {
+            let arr = array.as_any().downcast_ref::<Float32Array>().unwrap();
             let result: Float64Array = arr.iter().map(|v| v.map(|v| v as f64)).collect();
             Ok((
                 Field::new(name, DataType::Float64, true),
@@ -374,11 +487,474 @@ fn coerce_column(
                 Arc::new(result) as ArrayRef,
             ))
         },
-        DataType::Timestamp(unit, _) => {
-            let casted = timestamp_to_millis(array, unit);
+        DataType::Date64 => {
+            // Date64 stores days * 86400000 (millis since epoch)
+            let arr = array.as_any().downcast_ref::<Date64Array>().unwrap();
+            // Convert to Date32 (days since epoch) for Perspective
+            let result: Date32Array = arr
+                .iter()
+                .map(|v| v.map(|v| (v / 86_400_000) as i32))
+                .collect();
+            Ok((
+                Field::new(name, DataType::Date32, true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::Time32(TimeUnit::Second) => {
+            // Time as seconds since midnight → store as millisecond timestamp
+            let arr = array.as_any().downcast_ref::<Time32SecondArray>().unwrap();
+            let result: TimestampMillisecondArray =
+                arr.iter().map(|v| v.map(|v| v as i64 * 1_000)).collect();
             Ok((
                 Field::new(name, DataType::Timestamp(TimeUnit::Millisecond, None), true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::Time32(TimeUnit::Millisecond) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Time32MillisecondArray>()
+                .unwrap();
+            let result: TimestampMillisecondArray =
+                arr.iter().map(|v| v.map(|v| v as i64)).collect();
+            Ok((
+                Field::new(name, DataType::Timestamp(TimeUnit::Millisecond, None), true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::Time64(TimeUnit::Microsecond) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Time64MicrosecondArray>()
+                .unwrap();
+            let result: TimestampMillisecondArray =
+                arr.iter().map(|v| v.map(|v| v / 1_000)).collect();
+            Ok((
+                Field::new(name, DataType::Timestamp(TimeUnit::Millisecond, None), true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::Time64(TimeUnit::Nanosecond) => {
+            let arr = array
+                .as_any()
+                .downcast_ref::<Time64NanosecondArray>()
+                .unwrap();
+            let result: TimestampMillisecondArray =
+                arr.iter().map(|v| v.map(|v| v / 1_000_000)).collect();
+            Ok((
+                Field::new(name, DataType::Timestamp(TimeUnit::Millisecond, None), true),
+                Arc::new(result) as ArrayRef,
+            ))
+        },
+        DataType::LargeUtf8 => {
+            // LargeUtf8 → Utf8 (DuckDB uses LargeUtf8 for long strings)
+            let arr = array
+                .as_any()
+                .downcast_ref::<arrow_array::LargeStringArray>()
+                .unwrap();
+            let mut builder = StringBuilder::new();
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    builder.append_null();
+                } else {
+                    builder.append_value(arr.value(i));
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::Timestamp(unit, tz) => {
+            let casted = timestamp_to_millis(array, unit);
+            Ok((
+                Field::new(
+                    name,
+                    DataType::Timestamp(TimeUnit::Millisecond, tz.clone()),
+                    true,
+                ),
                 casted,
+            ))
+        },
+        DataType::Dictionary(key_type, _value_type) => {
+            // Dictionary-encoded columns — decode to plain string array.
+            // DuckDB uses dictionary encoding for low-cardinality string columns.
+            let mut builder = StringBuilder::new();
+            let num_rows = array.len();
+
+            macro_rules! decode_dict {
+                ($key_array_type:ty) => {{
+                    let dict = array
+                        .as_any()
+                        .downcast_ref::<arrow_array::DictionaryArray<$key_array_type>>()
+                        .unwrap();
+                    let values = dict.values();
+                    // Handle both Utf8 and LargeUtf8 value types (DuckDB may use either)
+                    let str_values = values.as_any().downcast_ref::<StringArray>();
+                    let large_str_values = values
+                        .as_any()
+                        .downcast_ref::<arrow_array::LargeStringArray>();
+                    for i in 0..num_rows {
+                        if array.is_null(i) {
+                            builder.append_null();
+                        } else {
+                            let key = dict.keys().value(i) as usize;
+                            if let Some(sv) = str_values {
+                                builder.append_value(sv.value(key));
+                            } else if let Some(lsv) = large_str_values {
+                                builder.append_value(lsv.value(key));
+                            } else {
+                                builder.append_value(format!("{:?}", values));
+                            }
+                        }
+                    }
+                }};
+            }
+
+            match key_type.as_ref() {
+                DataType::Int8 => decode_dict!(arrow_array::types::Int8Type),
+                DataType::Int16 => decode_dict!(arrow_array::types::Int16Type),
+                DataType::Int32 => decode_dict!(arrow_array::types::Int32Type),
+                DataType::Int64 => decode_dict!(arrow_array::types::Int64Type),
+                DataType::UInt8 => decode_dict!(arrow_array::types::UInt8Type),
+                DataType::UInt16 => decode_dict!(arrow_array::types::UInt16Type),
+                DataType::UInt32 => decode_dict!(arrow_array::types::UInt32Type),
+                DataType::UInt64 => decode_dict!(arrow_array::types::UInt64Type),
+                _ => {
+                    tracing::error!(
+                        "Unsupported dictionary key type: {:?} for column '{}'",
+                        key_type,
+                        name
+                    );
+                    for i in 0..num_rows {
+                        if array.is_null(i) {
+                            builder.append_null();
+                        } else {
+                            builder.append_value("?");
+                        }
+                    }
+                },
+            }
+
+            Ok((
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::FixedSizeBinary(16) => {
+            // DuckDB extension types: hugeint, uhugeint, uuid
+            let ext_name = field
+                .metadata()
+                .get("ARROW:extension:name")
+                .map(|s| s.as_str());
+            let arr = array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            match ext_name {
+                Some("arrow.uuid") => {
+                    // UUID: format as 8-4-4-4-12 hex string
+                    let mut builder = StringBuilder::new();
+                    for i in 0..arr.len() {
+                        if arr.is_null(i) {
+                            builder.append_null();
+                        } else {
+                            let bytes = arr.value(i);
+                            let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+                            builder.append_value(format!(
+                                "{}-{}-{}-{}-{}",
+                                &hex[0..8],
+                                &hex[8..12],
+                                &hex[12..16],
+                                &hex[16..20],
+                                &hex[20..32]
+                            ));
+                        }
+                    }
+                    Ok((
+                        Field::new(name, DataType::Utf8, true),
+                        Arc::new(builder.finish()) as ArrayRef,
+                    ))
+                },
+                _ => {
+                    // hugeint/uhugeint: read as i128, convert to f64
+                    // This is lossy for very large values but makes them numeric/sortable
+                    let mut builder = Float64Builder::new();
+                    for i in 0..arr.len() {
+                        if arr.is_null(i) {
+                            builder.append_null();
+                        } else {
+                            let bytes = arr.value(i);
+                            let val = i128::from_le_bytes(bytes.try_into().unwrap());
+                            builder.append_value(val as f64);
+                        }
+                    }
+                    Ok((
+                        Field::new(name, DataType::Float64, true),
+                        Arc::new(builder.finish()) as ArrayRef,
+                    ))
+                },
+            }
+        },
+        DataType::FixedSizeBinary(8) => {
+            // DuckDB time_tz: bits[63:24] = microseconds, bits[23:0] = offset_encoded
+            // offset_encoded = 57599 - offset_seconds
+            let arr = array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            let mut builder = StringBuilder::new();
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let bytes = arr.value(i);
+                    let raw = u64::from_le_bytes(bytes.try_into().unwrap());
+                    let micros = raw >> 24;
+                    let offset_encoded = (raw & 0xFFFFFF) as i64;
+                    let offset_secs = 57599 - offset_encoded;
+
+                    let total_secs = micros / 1_000_000;
+                    let frac_micros = micros % 1_000_000;
+                    let h = total_secs / 3600;
+                    let m = (total_secs % 3600) / 60;
+                    let s = total_secs % 60;
+
+                    let abs_off = offset_secs.unsigned_abs();
+                    let off_h = abs_off / 3600;
+                    let off_m = (abs_off % 3600) / 60;
+                    let sign = if offset_secs >= 0 { '+' } else { '-' };
+
+                    let time_str = if frac_micros > 0 {
+                        let frac = format!("{:06}", frac_micros)
+                            .trim_end_matches('0')
+                            .to_string();
+                        format!("{:02}:{:02}:{:02}.{}", h, m, s, frac)
+                    } else {
+                        format!("{:02}:{:02}:{:02}", h, m, s)
+                    };
+
+                    if off_m > 0 {
+                        builder
+                            .append_value(format!("{}{}{:02}:{:02}", time_str, sign, off_h, off_m));
+                    } else {
+                        builder.append_value(format!("{}{}{:02}", time_str, sign, off_h));
+                    }
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => {
+            // DuckDB INTERVAL: struct { months: i32, days: i32, nanoseconds: i64 }
+            let arr = array
+                .as_any()
+                .downcast_ref::<arrow_array::IntervalMonthDayNanoArray>()
+                .unwrap();
+            let mut builder = StringBuilder::new();
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let val = arr.value(i);
+                    let months = val.months;
+                    let days = val.days;
+                    let nanos = val.nanoseconds;
+                    let micros = nanos / 1_000;
+                    let total_secs = micros.unsigned_abs() / 1_000_000;
+                    let frac_micros = micros.unsigned_abs() % 1_000_000;
+                    let h = total_secs / 3600;
+                    let m = (total_secs % 3600) / 60;
+                    let s = total_secs % 60;
+
+                    let mut parts = Vec::new();
+                    let years = months / 12;
+                    let rem_months = months % 12;
+                    if years != 0 {
+                        parts.push(format!(
+                            "{} year{}",
+                            years,
+                            if years.abs() != 1 { "s" } else { "" }
+                        ));
+                    }
+                    if rem_months != 0 {
+                        parts.push(format!(
+                            "{} month{}",
+                            rem_months,
+                            if rem_months.abs() != 1 { "s" } else { "" }
+                        ));
+                    }
+                    if days != 0 {
+                        parts.push(format!(
+                            "{} day{}",
+                            days,
+                            if days.abs() != 1 { "s" } else { "" }
+                        ));
+                    }
+                    if h > 0 || m > 0 || s > 0 || frac_micros > 0 {
+                        let neg = if micros < 0 { "-" } else { "" };
+                        if frac_micros > 0 {
+                            let frac = format!("{:06}", frac_micros)
+                                .trim_end_matches('0')
+                                .to_string();
+                            parts.push(format!("{}{:02}:{:02}:{:02}.{}", neg, h, m, s, frac));
+                        } else {
+                            parts.push(format!("{}{:02}:{:02}:{:02}", neg, h, m, s));
+                        }
+                    }
+                    if parts.is_empty() {
+                        parts.push("00:00:00".to_string());
+                    }
+                    builder.append_value(parts.join(" "));
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::Interval(_) => {
+            // Other interval units — stringify
+            let num_rows = array.len();
+            let mut builder = StringBuilder::new();
+            for i in 0..num_rows {
+                if array.is_null(i) {
+                    builder.append_null();
+                } else {
+                    builder.append_value(format!("{:?}", array.as_ref()));
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::Binary | DataType::LargeBinary => {
+            // DuckDB extension types via metadata: bignum, varint, bit
+            // For all binary types, convert to hex string representation
+            let num_rows = array.len();
+            let mut builder = StringBuilder::new();
+
+            let get_bytes = |i: usize| -> Option<&[u8]> {
+                if let Some(arr) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
+                    if arr.is_null(i) {
+                        None
+                    } else {
+                        Some(arr.value(i))
+                    }
+                } else if let Some(arr) = array
+                    .as_any()
+                    .downcast_ref::<arrow_array::LargeBinaryArray>()
+                {
+                    if arr.is_null(i) {
+                        None
+                    } else {
+                        Some(arr.value(i))
+                    }
+                } else {
+                    None
+                }
+            };
+
+            // Check extension metadata for type-specific formatting
+            let ext_meta = field
+                .metadata()
+                .get("ARROW:extension:metadata")
+                .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+                .and_then(|v| {
+                    v.get("type_name")
+                        .and_then(|t| t.as_str().map(|s| s.to_string()))
+                });
+
+            for i in 0..num_rows {
+                match get_bytes(i) {
+                    None => builder.append_null(),
+                    Some(bytes) => {
+                        match ext_meta.as_deref() {
+                            Some("bignum") | Some("varint") => {
+                                // DuckDB bignum: 3-byte header + big-endian magnitude
+                                if bytes.len() >= 3 {
+                                    let is_positive = (bytes[0] & 0x80) != 0;
+                                    let data_size = (((bytes[0] & 0x7F) as usize) << 16)
+                                        | ((bytes[1] as usize) << 8)
+                                        | (bytes[2] as usize);
+                                    let mut magnitude: u128 = 0;
+                                    for j in 0..data_size.min(bytes.len() - 3) {
+                                        let mut b = bytes[3 + j];
+                                        if !is_positive {
+                                            b = !b;
+                                        }
+                                        magnitude = (magnitude << 8) | (b as u128);
+                                    }
+                                    if is_positive {
+                                        builder.append_value(format!("{}", magnitude));
+                                    } else {
+                                        builder.append_value(format!("-{}", magnitude));
+                                    }
+                                } else {
+                                    builder.append_value("0");
+                                }
+                            },
+                            Some("bit") => {
+                                // DuckDB bit string: first 4 bytes = padding count, rest = bit data
+                                if bytes.len() >= 4 {
+                                    let padding =
+                                        u32::from_le_bytes(bytes[0..4].try_into().unwrap())
+                                            as usize;
+                                    let data = &bytes[4..];
+                                    let total_bits = data.len() * 8 - padding;
+                                    let mut bits = String::with_capacity(total_bits);
+                                    for bit_idx in 0..total_bits {
+                                        let byte_idx = bit_idx / 8;
+                                        let bit_pos = 7 - (bit_idx % 8);
+                                        if byte_idx < data.len()
+                                            && (data[byte_idx] >> bit_pos) & 1 == 1
+                                        {
+                                            bits.push('1');
+                                        } else {
+                                            bits.push('0');
+                                        }
+                                    }
+                                    builder.append_value(bits);
+                                } else {
+                                    builder.append_value("");
+                                }
+                            },
+                            _ => {
+                                // Generic binary → hex blob
+                                let hex: String =
+                                    bytes.iter().map(|b| format!("{:02X}", b)).collect();
+                                builder.append_value(format!("\\x{}", hex));
+                            },
+                        }
+                    },
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::FixedSizeBinary(_) => {
+            // Other fixed-size binary types — convert to hex string
+            let arr = array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            let mut builder = StringBuilder::new();
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let hex: String = arr.value(i).iter().map(|b| format!("{:02X}", b)).collect();
+                    builder.append_value(format!("\\x{}", hex));
+                }
+            }
+            Ok((
+                Field::new(name, DataType::Utf8, true),
+                Arc::new(builder.finish()) as ArrayRef,
             ))
         },
         dt => {
@@ -441,6 +1017,10 @@ impl VirtualDataSlice {
         let has_group_by = !self.config.group_by.is_empty();
         let has_split_by = !self.config.split_by.is_empty();
         let is_total = self.config.group_rollup_mode == GroupRollupMode::Total;
+
+        // Coerce the batch to Perspective-compatible types (handles UInt, Int8/16,
+        // Float32, etc.)
+        let batch = coerce_batch(&batch)?;
 
         if !has_group_by && !has_split_by && !is_total {
             self.frozen = Some(batch);
@@ -518,7 +1098,17 @@ impl VirtualDataSlice {
         }
 
         let new_schema = Arc::new(Schema::new(new_fields));
-        self.frozen = Some(RecordBatch::try_new(new_schema, new_arrays)?);
+        if new_schema.fields().is_empty() {
+            // No data columns (e.g. filter dropdown view with only group_by).
+            // Use try_new_with_options to allow zero columns with a row count.
+            self.frozen = Some(RecordBatch::try_new_with_options(
+                new_schema,
+                new_arrays,
+                &arrow_array::RecordBatchOptions::new().with_row_count(Some(num_rows)),
+            )?);
+        } else {
+            self.frozen = Some(RecordBatch::try_new(new_schema, new_arrays)?);
+        }
         Ok(())
     }
 
@@ -543,7 +1133,7 @@ impl VirtualDataSlice {
                         Arc::new(b.finish()),
                     ),
                     ColumnBuilder::Integer(b) => (
-                        Field::new(name, DataType::Int32, true),
+                        Field::new(name, DataType::Int64, true),
                         Arc::new(b.finish()),
                     ),
                     ColumnBuilder::Datetime(b) => (
@@ -606,7 +1196,7 @@ impl VirtualDataSlice {
                             DataType::Boolean => VirtualDataCell::Boolean(None),
                             DataType::Utf8 => VirtualDataCell::String(None),
                             DataType::Float64 => VirtualDataCell::Float(None),
-                            DataType::Int32 => VirtualDataCell::Integer(None),
+                            DataType::Int64 => VirtualDataCell::Integer(None),
                             DataType::Timestamp(TimeUnit::Millisecond, _) => {
                                 VirtualDataCell::Datetime(None)
                             },
@@ -626,8 +1216,8 @@ impl VirtualDataSlice {
                                 let arr = col.as_any().downcast_ref::<Float64Array>().unwrap();
                                 VirtualDataCell::Float(Some(arr.value(row_idx)))
                             },
-                            DataType::Int32 => {
-                                let arr = col.as_any().downcast_ref::<Int32Array>().unwrap();
+                            DataType::Int64 => {
+                                let arr = col.as_any().downcast_ref::<Int64Array>().unwrap();
                                 VirtualDataCell::Integer(Some(arr.value(row_idx)))
                             },
                             DataType::Timestamp(TimeUnit::Millisecond, _) => {
@@ -714,8 +1304,8 @@ impl VirtualDataSlice {
                             .collect::<Vec<_>>(),
                     )?
                 },
-                DataType::Int32 => {
-                    let arr = col.as_any().downcast_ref::<Int32Array>().unwrap();
+                DataType::Int64 => {
+                    let arr = col.as_any().downcast_ref::<Int64Array>().unwrap();
                     serde_json::to_value(
                         (0..num_rows)
                             .map(|i| {

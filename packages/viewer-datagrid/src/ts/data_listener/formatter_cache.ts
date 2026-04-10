@@ -30,6 +30,13 @@ const LEGACY_CONFIG: Record<
     string,
     { format: Intl.NumberFormatOptions | Intl.DateTimeFormatOptions }
 > = {
+    integer: {
+        format: {
+            style: "decimal",
+            minimumFractionDigits: 0,
+            maximumFractionDigits: 0,
+        },
+    },
     float: {
         format: {
             style: "decimal",
