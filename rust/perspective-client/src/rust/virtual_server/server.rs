@@ -26,11 +26,11 @@ use crate::proto::table_validate_expr_resp::ExprValidationError;
 use crate::proto::{
     ColumnType, GetFeaturesResp, GetHostedTablesResp, MakeTableResp, Request, Response,
     ServerError, TableMakePortResp, TableMakeViewResp, TableOnDeleteResp, TableRemoveDeleteResp,
-    TableSchemaResp, TableSizeResp, TableValidateExprResp, ViewColumnPathsResp, ViewDeleteResp,
-    ViewDimensionsResp, ViewExpressionSchemaResp, ViewGetConfigResp, ViewGetMinMaxResp,
-    ViewOnDeleteResp, ViewOnUpdateResp, ViewRemoveDeleteResp, ViewRemoveOnUpdateResp,
-    ViewSchemaResp, ViewToArrowResp, ViewToColumnsStringResp, ViewToCsvResp,
-    ViewToNdjsonStringResp, ViewToRowsStringResp,
+    TableSchemaResp, TableSizeResp, TableValidateExprResp, ViewCollapseResp, ViewColumnPathsResp,
+    ViewDeleteResp, ViewDimensionsResp, ViewExpandResp, ViewExpressionSchemaResp,
+    ViewGetConfigResp, ViewGetMinMaxResp, ViewOnDeleteResp, ViewOnUpdateResp, ViewRemoveDeleteResp,
+    ViewRemoveOnUpdateResp, ViewSchemaResp, ViewToArrowResp, ViewToColumnsStringResp,
+    ViewToCsvResp, ViewToNdjsonStringResp, ViewToRowsStringResp,
 };
 
 macro_rules! respond {
@@ -460,6 +460,20 @@ impl<T: VirtualServerHandler> VirtualServer<T> {
             },
             ViewRemoveDeleteReq(_) => {
                 respond!(msg, ViewRemoveDeleteResp {})
+            },
+            ViewCollapseReq(req) => {
+                let num_changed = self
+                    .handler
+                    .view_collapse(msg.entity_id.as_str(), req.row_index)
+                    .await?;
+                respond!(msg, ViewCollapseResp { num_changed })
+            },
+            ViewExpandReq(req) => {
+                let num_changed = self
+                    .handler
+                    .view_expand(msg.entity_id.as_str(), req.row_index)
+                    .await?;
+                respond!(msg, ViewExpandResp { num_changed })
             },
             x => {
                 // Return an error response instead of empty bytes

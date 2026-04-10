@@ -21,8 +21,9 @@ use arrow_array::cast::AsArray;
 use arrow_array::types::Int32Type;
 use arrow_array::{
     Array, ArrayAccessor, ArrayRef, BooleanArray, Date32Array, Date64Array, Decimal128Array,
-    Float32Array, Float64Array, Int8Array, Int16Array, Int32Array, Int64Array, LargeStringArray,
-    RecordBatch, StringArray, Time32MillisecondArray, Time32SecondArray, Time64MicrosecondArray,
+    FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
+    Int64Array, LargeStringArray, RecordBatch, StringArray, Time32MillisecondArray,
+    Time32SecondArray, Time64MicrosecondArray,
     Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
     TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
     UInt64Array,
@@ -299,10 +300,39 @@ fn extract_scalar(array: &ArrayRef, row_idx: usize) -> Scalar {
             let arr = array.as_any().downcast_ref::<StringArray>().unwrap();
             Scalar::String(arr.value(row_idx).to_string())
         },
-        DataType::Dictionary(..) => {
-            let dict = array.as_dictionary::<Int32Type>();
-            let values = dict.downcast_dict::<StringArray>().unwrap();
-            Scalar::String(values.value(row_idx).to_string())
+        // `extract_scalar` runs against the raw incoming `RecordBatch`, not the
+        // output of `coerce_column`, so the key type is whatever the source
+        // produced. DuckDB emits ENUMs with the narrowest key that fits, so
+        // assuming `Int32` here panics on any table with a small ENUM.
+        DataType::Dictionary(key_type, _) => {
+            macro_rules! extract_dict_str {
+                ($key_type:ty) => {{
+                    let dict = array
+                        .as_any()
+                        .downcast_ref::<arrow_array::DictionaryArray<$key_type>>()
+                        .unwrap();
+                    let values = dict.values();
+                    let key = dict.keys().value(row_idx) as usize;
+                    if let Some(sv) = values.as_any().downcast_ref::<StringArray>() {
+                        Scalar::String(sv.value(key).to_string())
+                    } else if let Some(lsv) = values.as_any().downcast_ref::<LargeStringArray>() {
+                        Scalar::String(lsv.value(key).to_string())
+                    } else {
+                        Scalar::String(format!("[Dictionary<{}>]", values.data_type()))
+                    }
+                }};
+            }
+            match key_type.as_ref() {
+                DataType::Int8 => extract_dict_str!(arrow_array::types::Int8Type),
+                DataType::Int16 => extract_dict_str!(arrow_array::types::Int16Type),
+                DataType::Int32 => extract_dict_str!(arrow_array::types::Int32Type),
+                DataType::Int64 => extract_dict_str!(arrow_array::types::Int64Type),
+                DataType::UInt8 => extract_dict_str!(arrow_array::types::UInt8Type),
+                DataType::UInt16 => extract_dict_str!(arrow_array::types::UInt16Type),
+                DataType::UInt32 => extract_dict_str!(arrow_array::types::UInt32Type),
+                DataType::UInt64 => extract_dict_str!(arrow_array::types::UInt64Type),
+                _ => Scalar::String(format!("[Dictionary<{}>]", key_type)),
+            }
         },
         DataType::Float64 => {
             let arr = array.as_any().downcast_ref::<Float64Array>().unwrap();
@@ -381,7 +411,33 @@ fn coerce_column(
             Field::new(name, field.data_type().clone(), true),
             array.clone(),
         )),
-        DataType::Dictionary(..) => Ok((Field::new(name, dict_data_type(), true), array.clone())),
+        // A dictionary whose keys are not already `Int32` cannot simply be
+        // relabelled as `dict_data_type()` — the Field would then lie about the
+        // array, and the IPC writer emits a batch the reader cannot decode.
+        // Re-encode through the builder so keys and values both match.
+        DataType::Dictionary(key_type, value_type)
+            if key_type.as_ref() == &DataType::Int32
+                && value_type.as_ref() == &DataType::Utf8 =>
+        {
+            Ok((Field::new(name, dict_data_type(), true), array.clone()))
+        },
+        DataType::Dictionary(..) => {
+            let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+            for i in 0..array.len() {
+                if array.is_null(i) {
+                    builder.append_null();
+                } else {
+                    match extract_scalar(array, i) {
+                        Scalar::String(s) => builder.append_value(s),
+                        other => builder.append_value(format!("{:?}", other)),
+                    }
+                }
+            }
+            Ok((
+                Field::new(name, dict_data_type(), true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
         DataType::Utf8 => {
             let arr = array.as_any().downcast_ref::<StringArray>().unwrap();
             let mut builder = StringDictionaryBuilder::<Int32Type>::new();
@@ -554,6 +610,381 @@ fn coerce_column(
                 Arc::new(builder.finish()) as ArrayRef,
             ))
         },
+        DataType::FixedSizeBinary(16) => {
+            // DuckDB extension types: hugeint, uhugeint, uuid
+            let ext_name = field
+                .metadata()
+                .get("ARROW:extension:name")
+                .map(|s| s.as_str());
+            let arr = array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            match ext_name {
+                Some("arrow.uuid") => {
+                    // UUID: format as 8-4-4-4-12 hex string
+                    let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+                    for i in 0..arr.len() {
+                        if arr.is_null(i) {
+                            builder.append_null();
+                        } else {
+                            let bytes = arr.value(i);
+                            let hex: String = bytes.iter().map(|b| format!("{:02x}", b)).collect();
+                            builder.append_value(format!(
+                                "{}-{}-{}-{}-{}",
+                                &hex[0..8],
+                                &hex[8..12],
+                                &hex[12..16],
+                                &hex[16..20],
+                                &hex[20..32]
+                            ));
+                        }
+                    }
+                    Ok((
+                        Field::new(name, dict_data_type(), true),
+                        Arc::new(builder.finish()) as ArrayRef,
+                    ))
+                },
+                _ => {
+                    // hugeint/uhugeint: read as i128, convert to f64. Lossy past
+                    // 2^53 but keeps the column numeric and sortable, which
+                    // matches how Int64 is handled above.
+                    let mut builder = Float64Builder::new();
+                    for i in 0..arr.len() {
+                        if arr.is_null(i) {
+                            builder.append_null();
+                        } else {
+                            let bytes = arr.value(i);
+                            let val = i128::from_le_bytes(bytes.try_into().unwrap());
+                            builder.append_value(val as f64);
+                        }
+                    }
+                    Ok((
+                        Field::new(name, DataType::Float64, true),
+                        Arc::new(builder.finish()) as ArrayRef,
+                    ))
+                },
+            }
+        },
+        DataType::FixedSizeBinary(8) => {
+            // DuckDB time_tz: bits[63:24] = microseconds, bits[23:0] = offset_encoded
+            // offset_encoded = 57599 - offset_seconds
+            let arr = array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let bytes = arr.value(i);
+                    let raw = u64::from_le_bytes(bytes.try_into().unwrap());
+                    let micros = raw >> 24;
+                    let offset_encoded = (raw & 0xFFFFFF) as i64;
+                    let offset_secs = 57599 - offset_encoded;
+
+                    let total_secs = micros / 1_000_000;
+                    let frac_micros = micros % 1_000_000;
+                    let h = total_secs / 3600;
+                    let m = (total_secs % 3600) / 60;
+                    let s = total_secs % 60;
+
+                    let abs_off = offset_secs.unsigned_abs();
+                    let off_h = abs_off / 3600;
+                    let off_m = (abs_off % 3600) / 60;
+                    let sign = if offset_secs >= 0 { '+' } else { '-' };
+
+                    let time_str = if frac_micros > 0 {
+                        let frac = format!("{:06}", frac_micros)
+                            .trim_end_matches('0')
+                            .to_string();
+                        format!("{:02}:{:02}:{:02}.{}", h, m, s, frac)
+                    } else {
+                        format!("{:02}:{:02}:{:02}", h, m, s)
+                    };
+
+                    if off_m > 0 {
+                        builder
+                            .append_value(format!("{}{}{:02}:{:02}", time_str, sign, off_h, off_m));
+                    } else {
+                        builder.append_value(format!("{}{}{:02}", time_str, sign, off_h));
+                    }
+                }
+            }
+            Ok((
+                Field::new(name, dict_data_type(), true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::Interval(arrow_schema::IntervalUnit::MonthDayNano) => {
+            // DuckDB INTERVAL: struct { months: i32, days: i32, nanoseconds: i64 }
+            let arr = array
+                .as_any()
+                .downcast_ref::<arrow_array::IntervalMonthDayNanoArray>()
+                .unwrap();
+            let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let val = arr.value(i);
+                    let months = val.months;
+                    let days = val.days;
+                    let nanos = val.nanoseconds;
+                    let micros = nanos / 1_000;
+                    let total_secs = micros.unsigned_abs() / 1_000_000;
+                    let frac_micros = micros.unsigned_abs() % 1_000_000;
+                    let h = total_secs / 3600;
+                    let m = (total_secs % 3600) / 60;
+                    let s = total_secs % 60;
+
+                    let mut parts = Vec::new();
+                    let years = months / 12;
+                    let rem_months = months % 12;
+                    if years != 0 {
+                        parts.push(format!(
+                            "{} year{}",
+                            years,
+                            if years.abs() != 1 { "s" } else { "" }
+                        ));
+                    }
+                    if rem_months != 0 {
+                        parts.push(format!(
+                            "{} month{}",
+                            rem_months,
+                            if rem_months.abs() != 1 { "s" } else { "" }
+                        ));
+                    }
+                    if days != 0 {
+                        parts.push(format!(
+                            "{} day{}",
+                            days,
+                            if days.abs() != 1 { "s" } else { "" }
+                        ));
+                    }
+                    if h > 0 || m > 0 || s > 0 || frac_micros > 0 {
+                        let neg = if micros < 0 { "-" } else { "" };
+                        if frac_micros > 0 {
+                            let frac = format!("{:06}", frac_micros)
+                                .trim_end_matches('0')
+                                .to_string();
+                            parts.push(format!("{}{:02}:{:02}:{:02}.{}", neg, h, m, s, frac));
+                        } else {
+                            parts.push(format!("{}{:02}:{:02}:{:02}", neg, h, m, s));
+                        }
+                    }
+                    if parts.is_empty() {
+                        parts.push("00:00:00".to_string());
+                    }
+                    builder.append_value(parts.join(" "));
+                }
+            }
+            Ok((
+                Field::new(name, dict_data_type(), true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::Interval(unit) => {
+            // Other interval units (DayTime, YearMonth)
+            let num_rows = array.len();
+            let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+            for i in 0..num_rows {
+                if array.is_null(i) {
+                    builder.append_null();
+                } else {
+                    match unit {
+                        arrow_schema::IntervalUnit::DayTime => {
+                            let arr = array
+                                .as_any()
+                                .downcast_ref::<arrow_array::IntervalDayTimeArray>()
+                                .unwrap();
+                            let val = arr.value(i);
+                            let days = val.days;
+                            let ms = val.milliseconds;
+                            let h = ms.unsigned_abs() / 3_600_000;
+                            let m = (ms.unsigned_abs() % 3_600_000) / 60_000;
+                            let s = (ms.unsigned_abs() % 60_000) / 1_000;
+                            let neg = if ms < 0 { "-" } else { "" };
+                            if days != 0 {
+                                builder.append_value(format!(
+                                    "{} day{} {}{:02}:{:02}:{:02}",
+                                    days,
+                                    if days.abs() != 1 { "s" } else { "" },
+                                    neg,
+                                    h,
+                                    m,
+                                    s
+                                ));
+                            } else {
+                                builder.append_value(format!("{}{:02}:{:02}:{:02}", neg, h, m, s));
+                            }
+                        },
+                        arrow_schema::IntervalUnit::YearMonth => {
+                            let arr = array
+                                .as_any()
+                                .downcast_ref::<arrow_array::IntervalYearMonthArray>()
+                                .unwrap();
+                            let months = arr.value(i);
+                            let years = months / 12;
+                            let rem = months % 12;
+                            let mut parts = Vec::new();
+                            if years != 0 {
+                                parts.push(format!(
+                                    "{} year{}",
+                                    years,
+                                    if years.abs() != 1 { "s" } else { "" }
+                                ));
+                            }
+                            if rem != 0 {
+                                parts.push(format!(
+                                    "{} month{}",
+                                    rem,
+                                    if rem.abs() != 1 { "s" } else { "" }
+                                ));
+                            }
+                            builder.append_value(if parts.is_empty() {
+                                "00:00:00".to_string()
+                            } else {
+                                parts.join(" ")
+                            });
+                        },
+                        _ => builder.append_value(format!("[Interval<{:?}>]", unit)),
+                    }
+                }
+            }
+            Ok((
+                Field::new(name, dict_data_type(), true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::Binary | DataType::LargeBinary => {
+            // DuckDB extension types via metadata: bignum, varint, bit.
+            // Everything else becomes a hex blob.
+            let num_rows = array.len();
+            let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+
+            let get_bytes = |i: usize| -> Option<&[u8]> {
+                if let Some(arr) = array.as_any().downcast_ref::<arrow_array::BinaryArray>() {
+                    if arr.is_null(i) {
+                        None
+                    } else {
+                        Some(arr.value(i))
+                    }
+                } else if let Some(arr) = array
+                    .as_any()
+                    .downcast_ref::<arrow_array::LargeBinaryArray>()
+                {
+                    if arr.is_null(i) {
+                        None
+                    } else {
+                        Some(arr.value(i))
+                    }
+                } else {
+                    None
+                }
+            };
+
+            // Check extension metadata for type-specific formatting
+            let ext_meta = field
+                .metadata()
+                .get("ARROW:extension:metadata")
+                .and_then(|m| serde_json::from_str::<serde_json::Value>(m).ok())
+                .and_then(|v| {
+                    v.get("type_name")
+                        .and_then(|t| t.as_str().map(|s| s.to_string()))
+                });
+
+            for i in 0..num_rows {
+                match get_bytes(i) {
+                    None => builder.append_null(),
+                    Some(bytes) => {
+                        match ext_meta.as_deref() {
+                            Some("bignum") | Some("varint") => {
+                                // DuckDB bignum: 3-byte header + big-endian magnitude
+                                if bytes.len() >= 3 {
+                                    let is_positive = (bytes[0] & 0x80) != 0;
+                                    let data_size = (((bytes[0] & 0x7F) as usize) << 16)
+                                        | ((bytes[1] as usize) << 8)
+                                        | (bytes[2] as usize);
+                                    let mut magnitude: u128 = 0;
+                                    for j in 0..data_size.min(bytes.len() - 3) {
+                                        let mut b = bytes[3 + j];
+                                        if !is_positive {
+                                            b = !b;
+                                        }
+                                        magnitude = (magnitude << 8) | (b as u128);
+                                    }
+                                    if is_positive {
+                                        builder.append_value(format!("{}", magnitude));
+                                    } else {
+                                        builder.append_value(format!("-{}", magnitude));
+                                    }
+                                } else {
+                                    builder.append_value("0");
+                                }
+                            },
+                            Some("bit") => {
+                                // DuckDB bit string: first byte = padding count, rest =
+                                // bit data (MSB first). Padding bits lead the first
+                                // data byte.
+                                if bytes.len() >= 2 {
+                                    let padding = bytes[0] as usize;
+                                    let data = &bytes[1..];
+                                    let all_bits = data.len() * 8;
+                                    let total_bits = all_bits.saturating_sub(padding);
+                                    let mut bits = String::with_capacity(total_bits.min(1_000_000));
+                                    for bit_idx in padding..all_bits {
+                                        let byte_idx = bit_idx / 8;
+                                        let bit_pos = 7 - (bit_idx % 8);
+                                        if byte_idx < data.len()
+                                            && (data[byte_idx] >> bit_pos) & 1 == 1
+                                        {
+                                            bits.push('1');
+                                        } else {
+                                            bits.push('0');
+                                        }
+                                    }
+                                    builder.append_value(bits);
+                                } else {
+                                    builder.append_value("");
+                                }
+                            },
+                            _ => {
+                                // Generic binary → hex blob
+                                let hex: String =
+                                    bytes.iter().map(|b| format!("{:02X}", b)).collect();
+                                builder.append_value(format!("\\x{}", hex));
+                            },
+                        }
+                    },
+                }
+            }
+            Ok((
+                Field::new(name, dict_data_type(), true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
+        DataType::FixedSizeBinary(_) => {
+            // Other fixed-size binary types — convert to hex string
+            let arr = array
+                .as_any()
+                .downcast_ref::<FixedSizeBinaryArray>()
+                .unwrap();
+            let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+            for i in 0..arr.len() {
+                if arr.is_null(i) {
+                    builder.append_null();
+                } else {
+                    let hex: String = arr.value(i).iter().map(|b| format!("{:02X}", b)).collect();
+                    builder.append_value(format!("\\x{}", hex));
+                }
+            }
+            Ok((
+                Field::new(name, dict_data_type(), true),
+                Arc::new(builder.finish()) as ArrayRef,
+            ))
+        },
         dt => {
             tracing::warn!(
                 "Coercing unknown Arrow type {} to Dictionary for column '{}'",
@@ -562,12 +993,15 @@ fn coerce_column(
             );
             let num_rows = array.len();
             let mut builder = StringDictionaryBuilder::<Int32Type>::new();
+            // A per-row `{:?}` of the sliced array re-formats the whole slice for
+            // every row, which is O(rows * array_size) and unreadable in a cell.
+            // One hoisted type label is both cheaper and more useful.
+            let type_label = format!("[{}]", dt);
             for i in 0..num_rows {
                 if array.is_null(i) {
                     builder.append_null();
                 } else {
-                    let scalar_arr = array.slice(i, 1);
-                    builder.append_value(format!("{:?}", scalar_arr));
+                    builder.append_value(&type_label);
                 }
             }
             Ok((

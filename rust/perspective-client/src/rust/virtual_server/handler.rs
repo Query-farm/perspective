@@ -158,6 +158,26 @@ pub trait VirtualServerHandler {
         Box::pin(async { unimplemented!("view_get_min_max not implemented") })
     }
 
+    /// Collapses a tree node at the given row index in a grouped view.
+    /// Returns the number of descendant rows hidden.
+    fn view_collapse(
+        &self,
+        _view_id: &str,
+        _row_index: u32,
+    ) -> VirtualServerFuture<'_, Result<u32, Self::Error>> {
+        Box::pin(async { Ok(0) })
+    }
+
+    /// Expands a tree node at the given row index in a grouped view.
+    /// Returns the number of descendant rows shown.
+    fn view_expand(
+        &self,
+        _view_id: &str,
+        _row_index: u32,
+    ) -> VirtualServerFuture<'_, Result<u32, Self::Error>> {
+        Box::pin(async { Ok(0) })
+    }
+
     // Unused
 
     /// Creates a new table with the given data.
