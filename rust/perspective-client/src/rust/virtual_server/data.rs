@@ -325,7 +325,7 @@ fn extract_scalar(array: &ArrayRef, row_idx: usize) -> Scalar {
                     {
                         Scalar::String(lsv.value(key).to_string())
                     } else {
-                        Scalar::String(format!("{:?}", values))
+                        Scalar::String(format!("[Dictionary<{}>]", values.data_type()))
                     }
                 }};
             }
@@ -338,17 +338,17 @@ fn extract_scalar(array: &ArrayRef, row_idx: usize) -> Scalar {
                 DataType::UInt16 => extract_dict_str!(arrow_array::types::UInt16Type),
                 DataType::UInt32 => extract_dict_str!(arrow_array::types::UInt32Type),
                 DataType::UInt64 => extract_dict_str!(arrow_array::types::UInt64Type),
-                _ => Scalar::String(format!("{:?}", array)),
+                _ => Scalar::String(format!("[Dictionary<{}>]", key_type)),
             }
         },
-        _ => Scalar::String(format!("{:?}", array)),
+        _ => Scalar::String(format!("[{}]", array.data_type())),
     }
 }
 
 /// Coerces an Arrow column to Perspective-compatible types, optionally
 /// renaming.
 /// Manually converts a timestamp array of any unit to milliseconds.
-fn timestamp_to_millis(array: &ArrayRef, unit: &TimeUnit) -> ArrayRef {
+fn timestamp_to_millis(array: &ArrayRef, unit: &TimeUnit, tz: &Option<Arc<str>>) -> ArrayRef {
     let millis: TimestampMillisecondArray = match unit {
         TimeUnit::Second => {
             let arr = array
@@ -374,6 +374,12 @@ fn timestamp_to_millis(array: &ArrayRef, unit: &TimeUnit) -> ArrayRef {
         TimeUnit::Millisecond => {
             return array.clone();
         },
+    };
+    // Preserve timezone metadata on the resulting array so it matches the Field
+    let millis = if let Some(tz) = tz {
+        millis.with_timezone(tz.clone())
+    } else {
+        millis
     };
     Arc::new(millis) as ArrayRef
 }
@@ -413,10 +419,10 @@ fn coerce_column(
                 Arc::new(result) as ArrayRef,
             ))
         },
-        DataType::Timestamp(TimeUnit::Millisecond, tz) => Ok((
+        DataType::Timestamp(TimeUnit::Millisecond, _) => Ok((
             Field::new(
                 name,
-                DataType::Timestamp(TimeUnit::Millisecond, tz.clone()),
+                DataType::Timestamp(TimeUnit::Millisecond, None),
                 true,
             ),
             array.clone(),
@@ -566,7 +572,7 @@ fn coerce_column(
             ))
         },
         DataType::Timestamp(unit, tz) => {
-            let casted = timestamp_to_millis(array, unit);
+            let casted = timestamp_to_millis(array, unit, tz);
             Ok((
                 Field::new(
                     name,
@@ -604,7 +610,8 @@ fn coerce_column(
                             } else if let Some(lsv) = large_str_values {
                                 builder.append_value(lsv.value(key));
                             } else {
-                                builder.append_value(format!("{:?}", values));
+                                tracing::warn!("Dictionary value type {:?} not Utf8/LargeUtf8 for column '{}'", values.data_type(), name);
+                                builder.append_value(format!("[Dictionary<{}>]", values.data_type()));
                             }
                         }
                     }
@@ -815,15 +822,42 @@ fn coerce_column(
                 Arc::new(builder.finish()) as ArrayRef,
             ))
         },
-        DataType::Interval(_) => {
-            // Other interval units — stringify
+        DataType::Interval(unit) => {
+            // Other interval units (DayTime, YearMonth)
             let num_rows = array.len();
             let mut builder = StringBuilder::new();
             for i in 0..num_rows {
                 if array.is_null(i) {
                     builder.append_null();
                 } else {
-                    builder.append_value(format!("{:?}", array.as_ref()));
+                    match unit {
+                        arrow_schema::IntervalUnit::DayTime => {
+                            let arr = array.as_any().downcast_ref::<arrow_array::IntervalDayTimeArray>().unwrap();
+                            let val = arr.value(i);
+                            let days = val.days;
+                            let ms = val.milliseconds;
+                            let h = ms.unsigned_abs() / 3_600_000;
+                            let m = (ms.unsigned_abs() % 3_600_000) / 60_000;
+                            let s = (ms.unsigned_abs() % 60_000) / 1_000;
+                            let neg = if ms < 0 { "-" } else { "" };
+                            if days != 0 {
+                                builder.append_value(format!("{} day{} {}{:02}:{:02}:{:02}", days, if days.abs() != 1 {"s"} else {""}, neg, h, m, s));
+                            } else {
+                                builder.append_value(format!("{}{:02}:{:02}:{:02}", neg, h, m, s));
+                            }
+                        },
+                        arrow_schema::IntervalUnit::YearMonth => {
+                            let arr = array.as_any().downcast_ref::<arrow_array::IntervalYearMonthArray>().unwrap();
+                            let months = arr.value(i);
+                            let years = months / 12;
+                            let rem = months % 12;
+                            let mut parts = Vec::new();
+                            if years != 0 { parts.push(format!("{} year{}", years, if years.abs() != 1 {"s"} else {""})); }
+                            if rem != 0 { parts.push(format!("{} month{}", rem, if rem.abs() != 1 {"s"} else {""})); }
+                            builder.append_value(if parts.is_empty() { "00:00:00".to_string() } else { parts.join(" ") });
+                        },
+                        _ => builder.append_value(format!("[Interval<{:?}>]", unit)),
+                    }
                 }
             }
             Ok((
@@ -898,15 +932,15 @@ fn coerce_column(
                                 }
                             },
                             Some("bit") => {
-                                // DuckDB bit string: first 4 bytes = padding count, rest = bit data
-                                if bytes.len() >= 4 {
-                                    let padding =
-                                        u32::from_le_bytes(bytes[0..4].try_into().unwrap())
-                                            as usize;
-                                    let data = &bytes[4..];
-                                    let total_bits = data.len() * 8 - padding;
-                                    let mut bits = String::with_capacity(total_bits);
-                                    for bit_idx in 0..total_bits {
+                                // DuckDB bit string: first byte = padding count, rest = bit data (MSB first)
+                                // Padding bits are at the start of the first data byte
+                                if bytes.len() >= 2 {
+                                    let padding = bytes[0] as usize;
+                                    let data = &bytes[1..];
+                                    let all_bits = data.len() * 8;
+                                    let total_bits = all_bits.saturating_sub(padding);
+                                    let mut bits = String::with_capacity(total_bits.min(1_000_000));
+                                    for bit_idx in padding..all_bits {
                                         let byte_idx = bit_idx / 8;
                                         let bit_pos = 7 - (bit_idx % 8);
                                         if byte_idx < data.len()
@@ -918,6 +952,8 @@ fn coerce_column(
                                         }
                                     }
                                     builder.append_value(bits);
+                                } else if bytes.len() == 1 {
+                                    builder.append_value("");
                                 } else {
                                     builder.append_value("");
                                 }
@@ -965,11 +1001,12 @@ fn coerce_column(
             );
             let num_rows = array.len();
             let mut builder = StringBuilder::new();
+            let type_label = format!("[{}]", dt);
             for i in 0..num_rows {
                 if array.is_null(i) {
                     builder.append_null();
                 } else {
-                    builder.append_value(format!("{:?}", array));
+                    builder.append_value(&type_label);
                 }
             }
             Ok((
