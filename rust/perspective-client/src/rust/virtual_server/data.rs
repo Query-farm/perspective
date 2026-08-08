@@ -453,10 +453,26 @@ fn coerce_column(
                 Arc::new(builder.finish()) as ArrayRef,
             ))
         },
-        DataType::Timestamp(TimeUnit::Millisecond, _) => Ok((
-            Field::new(name, DataType::Timestamp(TimeUnit::Millisecond, None), true),
-            array.clone(),
-        )),
+        // The Field is declared tz-less, so a tz-carrying source array must be
+        // rebuilt rather than cloned — otherwise the Field and the array
+        // disagree and the IPC writer emits a batch whose schema does not match
+        // its own columns. Only the `Some(tz)` case allocates.
+        DataType::Timestamp(TimeUnit::Millisecond, tz) => {
+            let casted = if tz.is_some() {
+                let arr = array
+                    .as_any()
+                    .downcast_ref::<TimestampMillisecondArray>()
+                    .unwrap();
+                let stripped: TimestampMillisecondArray = arr.iter().collect();
+                Arc::new(stripped) as ArrayRef
+            } else {
+                array.clone()
+            };
+            Ok((
+                Field::new(name, DataType::Timestamp(TimeUnit::Millisecond, None), true),
+                casted,
+            ))
+        },
         DataType::Int8 => {
             let arr = array.as_any().downcast_ref::<Int8Array>().unwrap();
             let result: Int32Array = arr.iter().map(|v| v.map(|v| v as i32)).collect();
