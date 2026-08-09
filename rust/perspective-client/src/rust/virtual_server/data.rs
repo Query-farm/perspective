@@ -23,10 +23,9 @@ use arrow_array::{
     Array, ArrayAccessor, ArrayRef, BooleanArray, Date32Array, Date64Array, Decimal128Array,
     FixedSizeBinaryArray, Float32Array, Float64Array, Int8Array, Int16Array, Int32Array,
     Int64Array, LargeStringArray, RecordBatch, StringArray, Time32MillisecondArray,
-    Time32SecondArray, Time64MicrosecondArray,
-    Time64NanosecondArray, TimestampMicrosecondArray, TimestampMillisecondArray,
-    TimestampNanosecondArray, TimestampSecondArray, UInt8Array, UInt16Array, UInt32Array,
-    UInt64Array,
+    Time32SecondArray, Time64MicrosecondArray, Time64NanosecondArray, TimestampMicrosecondArray,
+    TimestampMillisecondArray, TimestampNanosecondArray, TimestampSecondArray, UInt8Array,
+    UInt16Array, UInt32Array, UInt64Array,
 };
 use arrow_ipc::reader::{FileReader, StreamReader};
 use arrow_ipc::writer::StreamWriter;
@@ -416,8 +415,7 @@ fn coerce_column(
         // array, and the IPC writer emits a batch the reader cannot decode.
         // Re-encode through the builder so keys and values both match.
         DataType::Dictionary(key_type, value_type)
-            if key_type.as_ref() == &DataType::Int32
-                && value_type.as_ref() == &DataType::Utf8 =>
+            if key_type.as_ref() == &DataType::Int32 && value_type.as_ref() == &DataType::Utf8 =>
         {
             Ok((Field::new(name, dict_data_type(), true), array.clone()))
         },
@@ -514,14 +512,21 @@ fn coerce_column(
                 Arc::new(result) as ArrayRef,
             ))
         },
-        DataType::Int64 => {
-            let arr = array.as_any().downcast_ref::<Int64Array>().unwrap();
-            let result: Float64Array = arr.iter().map(|v| v.map(|v| v as f64)).collect();
-            Ok((
-                Field::new(name, DataType::Float64, true),
-                Arc::new(result) as ArrayRef,
-            ))
-        },
+        // Preserved as `Int64` rather than narrowed to `Float64`. DuckDB's
+        // `BIGINT` is everywhere — ids, hashes, `COUNT(*)` rollups — and `f64`
+        // silently corrupts past 2^53. Nothing downstream requires the
+        // narrowing: the flat-view path (no group_by/split_by) stores the source
+        // batch verbatim, so `Int64` already reaches consumers uncoerced, and
+        // `render_to_arrow_ipc` passes the column through to the datagrid at
+        // full width. `render_to_rows` / `render_to_columns_json` still narrow
+        // to `f64` at the JSON boundary, so export precision is unchanged —
+        // this buys exactness in the grouped datagrid and makes the grouped path
+        // agree with the flat one.
+        DataType::Int64 => Ok((Field::new(name, DataType::Int64, true), array.clone())),
+        // `UInt64` stays `Float64`: values above `i64::MAX` would wrap to
+        // negative in an `Int64` column, which is worse than losing low bits,
+        // and choosing the target per-batch would make the column's type
+        // unstable across viewports.
         DataType::UInt64 => {
             let arr = array.as_any().downcast_ref::<UInt64Array>().unwrap();
             let result: Float64Array = arr.iter().map(|v| v.map(|v| v as f64)).collect();
@@ -1263,6 +1268,11 @@ impl VirtualDataSlice {
                             },
                             DataType::Float64 => VirtualDataCell::Float(None),
                             DataType::Int32 => VirtualDataCell::Integer(None),
+                            // Matches the non-null arm below, which renders
+                            // `Int64` as a float. Without this the `_ => continue`
+                            // dropped the key entirely, so a null in a BIGINT
+                            // column produced a short row rather than a null one.
+                            DataType::Int64 => VirtualDataCell::Float(None),
                             DataType::Timestamp(TimeUnit::Millisecond, _) => {
                                 VirtualDataCell::Datetime(None)
                             },
